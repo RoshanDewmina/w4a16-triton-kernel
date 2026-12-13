@@ -23,6 +23,10 @@ VARIANTS = {
     "unpack_once": {"unpack_once": True},
     "unpack_once_bk128": {"unpack_once": True, "block_k": 128},
     "unpack_once_bk16": {"unpack_once": True, "block_k": 16},
+    "split2": {"split_k": 2},
+    "split3": {"split_k": 3},          # K // BLOCK_K often not divisible by 3: uneven slices
+    "split16": {"split_k": 16},        # usually more slices than k-tiles: some slices are empty
+    "split4_unpack_once": {"split_k": 4, "unpack_once": True},
 }
 
 
@@ -99,3 +103,36 @@ def test_strided_x_view(name):
 def test_repeat_calls_are_identical():
     case = make_case(7, 256, 64, bias=True)
     assert torch.equal(quant_linear(*case[:4], 128, case[4]), quant_linear(*case[:4], 128, case[4]))
+
+
+@pytest.mark.parametrize("split_k", [2, 3, 5, 64])
+def test_split_k_counts_bias_once(split_k):
+    # With x = 0 every partial sum is 0, so y must equal the bias exactly. If every K-slice added the
+    # bias, y would be split_k * bias and this would fail loudly.
+    x, qw, s, z, b = make_case(3, 512, 40, bias=True)
+    y = quant_linear(torch.zeros_like(x), qw, s, z, 128, b, split_k=split_k)
+    assert torch.equal(y, b.expand(3, -1))
+
+
+@pytest.mark.parametrize("split_k", [2, 4, 7])
+def test_split_k_matches_no_split_closely(split_k):
+    # Same math, different order of additions, so not bit-exact; it should still be far tighter than
+    # the contract's 1% bar.
+    case = make_case(5, 1024, 96, bias=True, seed=11)
+    base = quant_linear(*case[:4], 128, case[4]).float()
+    y = quant_linear(*case[:4], 128, case[4], split_k=split_k).float()
+    assert (y - base).abs().max() <= 2e-3 * base.abs().max()
+
+
+def test_split_k_covers_every_k_tile_once():
+    # Put a 1 on a single input channel k and zeros elsewhere: y then equals row k of the dequantized
+    # weight. Any k-tile skipped or counted twice by the slicing would show up as a wrong row.
+    from minserve.quant import dequantize_weight
+
+    K, N = 640, 16                     # 10 k-tiles of 64: uneven for split 3 and 4
+    _, qw, s, z, _ = make_case(1, K, N)
+    w = dequantize_weight(qw.cpu(), s.cpu(), z.cpu(), 128)          # [K, N] fp32
+    eye = torch.eye(K, dtype=torch.float16, device=qw.device)[::37]   # 18 one-hot rows spread over K
+    for split_k in (1, 3, 4, 10, 11):
+        y = quant_linear(eye, qw, s, z, 128, split_k=split_k).float().cpu()
+        torch.testing.assert_close(y, w[::37].half().float(), rtol=0, atol=0)

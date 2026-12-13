@@ -85,16 +85,25 @@ def main():
                 "fp16_cublas": lambda: F.linear(x, w),
                 "naive_dequant": lambda: naive_dequant_then_matmul(x, qw, s, z),
                 "triton_w4": lambda: quant_linear(x, qw, s, z, G),
+                "triton_w4_unpack_once": lambda: quant_linear(x, qw, s, z, G, unpack_once=True),
+                # split-K only matters when the plain grid is too small to fill the GPU (small M)
+                "triton_w4_split4": (lambda: quant_linear(x, qw, s, z, G, split_k=4)) if M <= 64 else None,
+                "triton_w4_split8": (lambda: quant_linear(x, qw, s, z, G, split_k=8)) if M <= 64 else None,
                 "tinygemm_w4": tinygemm_fn(x, K, N),
             }
             # Bytes that must cross HBM at minimum: weights + activations in + outputs out.
             act = 2 * M * K + 2 * M * N
             bytes_ = {"fp16_cublas": 2 * K * N + act,
                       "triton_w4": K * N // 2 + 3 * (K // G) * N + act}   # 2 B scale + 1 B zero
+            for v in ("unpack_once", "split4", "split8"):
+                bytes_[f"triton_w4_{v}"] = bytes_["triton_w4"]
             bytes_["tinygemm_w4"] = K * N // 2 + 4 * (K // G) * N + act
             for name, fn in fns.items():
                 if fn is None:
                     continue
+                if name.startswith("triton_w4_"):   # every variant must be correct before it is timed
+                    base = fns["triton_w4"]().float()
+                    assert (fn().float() - base).abs().max() <= 1e-2 * base.abs().max(), name
                 ms_ = do_bench(fn, warmup=25, rep=100, return_mode="median")
                 b = bytes_.get(name)
                 row = dict(K=K, N=N, M=M, impl=name, us=round(ms_ * 1e3, 2),
