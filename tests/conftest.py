@@ -11,6 +11,10 @@ from pathlib import Path
 import torch
 
 if not torch.cuda.is_available():
+    # On a GPU machine with a broken driver or CPU-only PyTorch, the suite would quietly fall back to
+    # the interpreter and skip the GPU-only cases, yet still "pass". REQUIRE_GPU=1 turns that into a failure.
+    if os.environ.get("REQUIRE_GPU") == "1":
+        raise RuntimeError("REQUIRE_GPU=1 but torch.cuda.is_available() is False: check the driver and the PyTorch build")
     os.environ.setdefault("TRITON_INTERPRET", "1")
 
 ROOT = Path(__file__).resolve().parents[1]

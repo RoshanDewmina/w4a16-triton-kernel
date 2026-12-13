@@ -1,7 +1,7 @@
 # triton-kernel: 4-bit weight-only matmul (W4A16) for minserve
 
 `y = x @ dequant(W) + bias`, with W stored as 4-bit integers plus a scale and zero point per group of
-128 input channels. The weights are dequantized in registers, so GPU memory only ever moves 4.25 bits
+128 input channels. The weights are dequantized in registers, so GPU memory only ever moves about 4.19 bits
 per weight instead of 16. That is what makes decode (small M, memory-bound) faster.
 
 Format and function signature: `KERNEL_INTERFACE.md` (v1) in the minserve engine. The engine's
@@ -21,7 +21,7 @@ this folder as `serving-engine/`, or point `MINSERVE_PATH` at it.
 
 ```bash
 python -m pytest -q tests          # CPU: uses Triton's interpreter, about 3 minutes
-bash bench/run_on_gpu.sh           # GPU box: PEAK_GBPS=2039 bash bench/run_on_gpu.sh
+bash bench/run_on_gpu.sh           # any NVIDIA GPU on Linux or WSL2; see docs/LOCAL_GPU.md
 ```
 
 On CPU the largest shapes and all bf16 cases are skipped (the interpreter is slow and has no bf16);

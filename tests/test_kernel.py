@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from conftest import DEVICE, assert_matches_ref, make_case
+from test_crosscheck import VARIANTS
 from triton_kernel import quant_linear
 
 ON_GPU = DEVICE == "cuda"
@@ -36,11 +37,12 @@ def test_contract_shapes_fp16(M, K, N):
 
 
 @pytest.mark.skipif(not ON_GPU, reason="the interpreter has no bf16 support; runs on GPU")
+@pytest.mark.parametrize("variant", list(VARIANTS))
 @pytest.mark.parametrize("K,N", SHAPES)
 @pytest.mark.parametrize("M", [1, 16, 257])
-def test_contract_shapes_bf16(M, K, N):
+def test_contract_shapes_bf16(M, K, N, variant):
     x, qw, s, z, b = make_case(M, K, N, dtype=torch.bfloat16, bias=True)
-    assert_matches_ref(quant_linear(x, qw, s, z, 128, b), x, qw, s, z, b)
+    assert_matches_ref(quant_linear(x, qw, s, z, 128, b, **VARIANTS[variant]), x, qw, s, z, b)
 
 
 def test_ragged_n_uses_masks():

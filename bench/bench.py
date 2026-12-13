@@ -4,15 +4,22 @@
     python bench/bench.py --quick          # 2 shapes, to check everything works before a long run
 
 Timing uses triton.testing.do_bench: it warms up first (the first call includes JIT compilation,
-which is not the kernel's speed), flushes L2 between runs so weights really come from HBM, and
+which is not the kernel's speed), flushes L2 between runs so weights really come from memory, and
 times with CUDA events, because GPU launches are asynchronous and a Python timer would only
 measure how long it took to queue the work.
+
+Two limits to state next to any number from this script:
+- Tiles are fixed and untuned (BM16 BN64 BK64), so at large M part of the slowdown is poor tiling,
+  not only the GPU becoming compute-bound. Autotuning (M4c) is needed before claiming the crossover.
+- It measures GPU time only. Python and launch overhead (several microseconds) is hidden, and at
+  M = 1 the kernel itself takes about that long, so end-to-end decode numbers belong to M5.
 """
 
 import argparse
 import csv
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -66,9 +73,13 @@ def main():
 
     shapes, ms = (SHAPES[:2], [1, 16, 256]) if args.quick else (SHAPES, MS)
     gpu = torch.cuda.get_device_name()
-    env = dict(gpu=gpu, torch=torch.__version__, triton=triton.__version__,
-               cuda=torch.version.cuda, driver=torch.cuda.get_device_properties(0).name,
-               sms=torch.cuda.get_device_properties(0).multi_processor_count)
+    props = torch.cuda.get_device_properties(0)
+    driver = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                            capture_output=True, text=True).stdout.strip()
+    env = dict(gpu=gpu, torch=torch.__version__, triton=triton.__version__, cuda=torch.version.cuda,
+               driver=driver, capability=f"sm_{props.major}{props.minor}", sms=props.multi_processor_count,
+               memory_gb=round(props.total_memory / 1e9, 1),
+               note="untuned tiles (BM16 BN64 BK64); GPU time only, launch overhead not included")
     out = Path(args.out or ROOT / "results" / f"{gpu.replace(' ', '_')}.csv")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.with_suffix(".env.json").write_text(json.dumps(env, indent=2))

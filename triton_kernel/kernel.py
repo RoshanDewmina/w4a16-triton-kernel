@@ -33,7 +33,7 @@ def _w4a16_kernel(
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
     UNPACK_ONCE: tl.constexpr, SPLIT_K: tl.constexpr,
 ):
-    # Which output tile is mine? The launch grid is (cdiv(M, BLOCK_M), cdiv(N, BLOCK_N)).
+    # Which output tile is mine? The launch grid is (cdiv(M, BLOCK_M), cdiv(N, BLOCK_N), SPLIT_K).
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
     pid_k = tl.program_id(2)        # which slice of K is mine; always 0 when SPLIT_K == 1
@@ -126,8 +126,14 @@ def quant_linear(x, qweight, scales, qzeros, group_size=128, bias=None,
     assert scales.shape == qzeros.shape == (K // group_size, N)
     assert scales.dtype == x.dtype and qzeros.dtype == torch.uint8
     assert K % group_size == 0 and group_size % block_k == 0, "a k-tile must sit inside one group"
-    assert block_m >= 16, "tl.dot needs at least 16 rows; small M is padded with masks"
-    assert block_k % 8 == 0, "a k-tile must cover whole int32 words"
+    for b in (block_m, block_n, block_k):
+        # tl.arange needs powers of two, and tl.dot on a GPU needs every tile side to be at least 16.
+        # (The CPU interpreter accepts smaller tiles, so without this a bad config would only fail on GPU.)
+        assert b >= 16 and b & (b - 1) == 0, "block sizes must be powers of two, at least 16"
+    # Pointer offsets like offs_m * stride are int32 inside the kernel. Past 2**31 elements they
+    # would wrap around silently, so refuse such sizes instead (far beyond any real layer here).
+    assert M * max(K, N) < 2**31 and K * N < 2**31, "tensor too large for int32 offsets"
+    assert bias is None or (bias.shape == (N,) and bias.is_contiguous()), "the kernel reads bias with stride 1"
     if not x.is_cuda and os.environ.get("TRITON_INTERPRET") != "1":
         raise RuntimeError("CPU tensors need TRITON_INTERPRET=1 set before triton is imported")
 
