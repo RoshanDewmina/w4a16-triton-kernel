@@ -52,10 +52,14 @@ def test_ragged_n_uses_masks():
     assert_matches_ref(quant_linear(x, qw, s, z, 128, b), x, qw, s, z, b)
 
 
-@pytest.mark.parametrize("bm,bn,bk", [(16, 32, 32), (16, 128, 128), (32, 64, 64), (64, 16, 16)])
-def test_block_sizes_do_not_change_the_answer(bm, bn, bk):
+# (16, 128, 128) with 2 pipeline stages needs 102400 bytes of shared memory, just over the 101376 an
+# RTX 5070 (and other consumer GPUs) allows per block, so the big tile runs with 1 stage here. A
+# different tile shape that does not fit is a resource limit, not a wrong answer.
+@pytest.mark.parametrize("bm,bn,bk,stages",
+                         [(16, 32, 32, 2), (16, 128, 128, 1), (16, 128, 64, 2), (32, 64, 64, 2), (64, 16, 16, 2)])
+def test_block_sizes_do_not_change_the_answer(bm, bn, bk, stages):
     x, qw, s, z, b = make_case(37, 256, 200, bias=True)
-    y = quant_linear(x, qw, s, z, 128, b, block_m=bm, block_n=bn, block_k=bk)
+    y = quant_linear(x, qw, s, z, 128, b, block_m=bm, block_n=bn, block_k=bk, num_stages=stages)
     assert_matches_ref(y, x, qw, s, z, b)
 
 

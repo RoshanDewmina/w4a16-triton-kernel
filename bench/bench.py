@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), os.environ.get("MINSERVE_PATH", str(ROOT.parent / "serving-engine"))]
 from minserve.quant import quantize_weight  # noqa: E402
 from triton_kernel import quant_linear      # noqa: E402
+from triton_kernel.configs import quant_linear_auto  # noqa: E402  (uses W4A16_TUNED if set)
 
 SHAPES = [(1536, 1536), (1536, 256), (1536, 8960), (8960, 1536), (2048, 8192)]  # (K, N)
 MS = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 2048]
@@ -79,7 +80,8 @@ def main():
     env = dict(gpu=gpu, torch=torch.__version__, triton=triton.__version__, cuda=torch.version.cuda,
                driver=driver, capability=f"sm_{props.major}{props.minor}", sms=props.multi_processor_count,
                memory_gb=round(props.total_memory / 1e9, 1),
-               note="untuned tiles (BM16 BN64 BK64); GPU time only, launch overhead not included")
+               note="untuned tiles (BM16 BN64 BK64); GPU time only, launch overhead not included",
+               tuned_table=os.environ.get("W4A16_TUNED") or None)
     out = Path(args.out or ROOT / "results" / f"{gpu.replace(' ', '_')}.csv")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.with_suffix(".env.json").write_text(json.dumps(env, indent=2))
@@ -100,13 +102,16 @@ def main():
                 # split-K only matters when the plain grid is too small to fill the GPU (small M)
                 "triton_w4_split4": (lambda: quant_linear(x, qw, s, z, G, split_k=4)) if M <= 64 else None,
                 "triton_w4_split8": (lambda: quant_linear(x, qw, s, z, G, split_k=8)) if M <= 64 else None,
+                # Tiles picked per (shape, M): from the sweep's tuned table if W4A16_TUNED names one, else defaults.
+                "triton_w4_auto": lambda: quant_linear_auto(x, qw, s, z, G),                       # contract-safe
+                "triton_w4_auto_split": lambda: quant_linear_auto(x, qw, s, z, G, allow_split_k=True),
                 "tinygemm_w4": tinygemm_fn(x, K, N),
             }
             # Bytes that must cross HBM at minimum: weights + activations in + outputs out.
             act = 2 * M * K + 2 * M * N
             bytes_ = {"fp16_cublas": 2 * K * N + act,
                       "triton_w4": K * N // 2 + 3 * (K // G) * N + act}   # 2 B scale + 1 B zero
-            for v in ("unpack_once", "split4", "split8"):
+            for v in ("unpack_once", "split4", "split8", "auto", "auto_split"):
                 bytes_[f"triton_w4_{v}"] = bytes_["triton_w4"]
             bytes_["tinygemm_w4"] = K * N // 2 + 4 * (K // G) * N + act
             for name, fn in fns.items():

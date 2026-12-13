@@ -34,7 +34,10 @@ they run on the GPU.
 - [ ] M3 GPU correctness and benchmark (scripts ready, not yet run)
 - [x] M4a `unpack_once=True`: load each int32 once (off by default until measured)
 - [x] M4b `split_k=N`: split K across programs for small M (off by default; needs an fp32 scratch buffer, which contract v1 does not allow)
-- [ ] M4c autotune block sizes per M (needs a GPU to mean anything)
+- [x] M3 first GPU run, RTX 5070 (results on branch gpu-results-2026-12-13): 337 of 338 tests passed; the one failure was a test tile too big for the card's 99 KB of shared memory, now fixed. Untuned: 1.4–1.6x over fp16 cuBLAS at M <= 16 on large-N layers, slower than fp16 on small-N layers and from M = 64 up; PyTorch's tinygemm int4 reaches 2.6–3.2x at M <= 16
+- [ ] M4c autotune: `bench/sweep.py` and `triton_kernel/configs.py` written and CPU-tested; needs a GPU run
+- [ ] M4d decode path without tensor cores (`triton_kernel/gemv.py`, no padding of M to 16): written and CPU-tested; needs a GPU run
+- Next GPU run: see docs/NEXT_RUN.md
 - [ ] M5 inside the engine: decode tokens/s and perplexity, fp16 vs int4
 
 Versions used: torch 2.15.0, triton 3.9.0.
