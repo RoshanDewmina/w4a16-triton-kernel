@@ -1,0 +1,111 @@
+"""Milestone 2: the W4A16 matmul as a Triton kernel (version 1, correctness first).
+
+Computes y = x @ dequant(qweight) + bias for the format in serving-engine/KERNEL_INTERFACE.md.
+Read tiled_reference.py first: this kernel is that file's inner loop, run in parallel, one
+program per output tile.
+
+Version 1 keeps things simple on purpose. Tuning (autotune, split-K, loading each int32 once)
+comes in milestone 4, each change measured on its own.
+"""
+
+import os
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _w4a16_kernel(
+    x_ptr, qw_ptr, s_ptr, z_ptr, b_ptr, y_ptr,       # pointers to the first element of each tensor
+    M, N, K,
+    stride_xm, stride_xk,                            # strides: how many elements to step per index
+    stride_qk, stride_qn,
+    stride_sg, stride_sn,
+    stride_zg, stride_zn,
+    stride_ym, stride_yn,
+    GROUP_SIZE: tl.constexpr,                        # constexpr: baked in at compile time,
+    HAS_BIAS: tl.constexpr,                          # so Triton can unroll and specialize
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    # Which output tile is mine? The launch grid is (cdiv(M, BLOCK_M), cdiv(N, BLOCK_N)).
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+
+    # Row and column indices this program covers. These are vectors, not scalars:
+    # every operation below works on a whole block at once.
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)            # [BM]
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)            # [BN]
+    offs_k = tl.arange(0, BLOCK_K)                              # [BK]
+    mask_m = offs_m < M                                         # the last tile can stick out past M
+    mask_n = offs_n < N
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)        # fp32 accumulator, lives in registers
+
+    for k0 in range(0, K, BLOCK_K):
+        k = k0 + offs_k                                          # [BK]; K % BLOCK_K == 0, so no k-mask
+
+        # 1. Activations tile [BM, BK]. Rows past M read as 0, so they add nothing.
+        a = tl.load(x_ptr + offs_m[:, None] * stride_xm + k[None, :] * stride_xk,
+                    mask=mask_m[:, None], other=0.0)
+
+        # 2. Packed weights [BK, BN]. Row k // 8 holds k's nibble; the 8 k's that share an int32
+        #    load the same address, and the cache serves the repeats (improved in milestone 4).
+        packed = tl.load(qw_ptr + (k[:, None] // 8) * stride_qk + offs_n[None, :] * stride_qn,
+                         mask=mask_n[None, :], other=0)
+
+        # 3. Unpack: move k's nibble to the bottom, then keep only 4 bits. The int32 is signed, so
+        #    >> copies the sign bit into the top; the & 0xF throws those copies away.
+        q = (packed >> ((k[:, None] % 8) * 4)) & 0xF            # [BK, BN], values 0..15
+
+        # 4. One quantization group covers this whole k-tile (BLOCK_K divides GROUP_SIZE),
+        #    so one row of scales and zeros serves all BK rows.
+        g = k0 // GROUP_SIZE
+        s = tl.load(s_ptr + g * stride_sg + offs_n * stride_sn, mask=mask_n, other=0.0)   # [BN]
+        z = tl.load(z_ptr + g * stride_zg + offs_n * stride_zn, mask=mask_n, other=0)     # [BN] uint8
+
+        # Dequantize in registers, in the activation dtype (fp16 or bf16) so tensor cores take it.
+        # q - z is a small integer (-15..15), exact in fp16; multiplying by s rounds once.
+        w = (q - z[None, :].to(tl.int32)).to(s.dtype) * s[None, :]
+
+        # 5. Tensor-core matmul on the tile, accumulating into fp32.
+        acc = tl.dot(a, w, acc)
+
+    if HAS_BIAS:
+        bias = tl.load(b_ptr + offs_n, mask=mask_n, other=0.0)
+        acc += bias[None, :].to(tl.float32)
+
+    # Write the tile once. The mask stops the edge tiles from writing outside y.
+    y_ptrs = y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :] * stride_yn
+    tl.store(y_ptrs, acc.to(y_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
+
+
+def quant_linear(x, qweight, scales, qzeros, group_size=128, bias=None,
+                 *, block_m=16, block_n=64, block_k=64, num_warps=4, num_stages=2):
+    """y = x @ dequant(W) + bias. Contract: serving-engine/KERNEL_INTERFACE.md v1."""
+    assert x.dim() == 2, "the engine flattens x to [M, K] before calling"
+    M, K = x.shape
+    N = qweight.shape[1]
+    assert qweight.dtype == torch.int32 and qweight.shape[0] * 8 == K, "qweight must be int32 [K//8, N]"
+    assert scales.shape == qzeros.shape == (K // group_size, N)
+    assert scales.dtype == x.dtype and qzeros.dtype == torch.uint8
+    assert K % group_size == 0 and group_size % block_k == 0, "a k-tile must sit inside one group"
+    assert block_m >= 16, "tl.dot needs at least 16 rows; small M is padded with masks"
+    if not x.is_cuda and os.environ.get("TRITON_INTERPRET") != "1":
+        raise RuntimeError("CPU tensors need TRITON_INTERPRET=1 set before triton is imported")
+
+    y = torch.empty((M, N), device=x.device, dtype=x.dtype)   # the only allocation, as the contract asks
+    grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
+    _w4a16_kernel[grid](
+        x, qweight, scales, qzeros, bias if bias is not None else y, y,
+        M, N, K,
+        x.stride(0), x.stride(1),
+        qweight.stride(0), qweight.stride(1),
+        scales.stride(0), scales.stride(1),
+        qzeros.stride(0), qzeros.stride(1),
+        y.stride(0), y.stride(1),
+        GROUP_SIZE=group_size, HAS_BIAS=bias is not None,
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
+        num_warps=num_warps, num_stages=num_stages,
+    )
+    return y

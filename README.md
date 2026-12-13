@@ -1,0 +1,36 @@
+# triton-kernel: 4-bit weight-only matmul (W4A16) for minserve
+
+`y = x @ dequant(W) + bias`, with W stored as 4-bit integers plus a scale and zero point per group of
+128 input channels. The weights are dequantized in registers, so GPU memory only ever moves 4.25 bits
+per weight instead of 16. That is what makes decode (small M, memory-bound) faster.
+
+Format and function signature: `KERNEL_INTERFACE.md` (v1) in the minserve engine. The engine's
+`minserve/quant.py` is the source of truth; the tests import it from there, so clone minserve next to
+this folder as `serving-engine/`, or point `MINSERVE_PATH` at it.
+
+## Reading order
+
+1. `triton_kernel/tiled_reference.py`: the algorithm as plain PyTorch loops, one tile at a time.
+2. `triton_kernel/kernel.py`: the same loop as a Triton kernel, one program per output tile.
+3. `tests/`: what "correct" means (the contract's error bar, ragged shapes, the sign-bit trap).
+4. `bench/bench.py`: how GPU code is timed honestly.
+
+## Run
+
+```bash
+python -m pytest -q tests          # CPU: uses Triton's interpreter, about 2 minutes
+bash bench/run_on_gpu.sh           # GPU box: PEAK_GBPS=2039 bash bench/run_on_gpu.sh
+```
+
+On CPU the largest shapes and all bf16 cases are skipped (the interpreter is slow and has no bf16);
+they run on the GPU.
+
+## Status
+
+- [x] M1 tiled reference, tested against the engine's reference
+- [x] M2 Triton kernel v1, correct in the interpreter on every contract shape that fits the CPU budget
+- [ ] M3 GPU correctness and benchmark (scripts ready, not yet run)
+- [ ] M4 tuning: autotune, split-K for small M, load each int32 once
+- [ ] M5 inside the engine: decode tokens/s and perplexity, fp16 vs int4
+
+Versions used: torch 2.15.0, triton 3.9.0.
