@@ -4,8 +4,9 @@ Computes y = x @ dequant(qweight) + bias for the format in serving-engine/KERNEL
 Read tiled_reference.py first: this kernel is that file's inner loop, run in parallel, one
 program per output tile.
 
-Version 1 keeps things simple on purpose. Tuning (autotune, split-K, loading each int32 once)
-comes in milestone 4, each change measured on its own.
+Version 1 keeps things simple on purpose. Milestone 4 adds options, each off by default until a GPU
+measurement shows it helps:
+- unpack_once: load each int32 once and fan it out to its 8 weights, instead of loading it 8 times.
 """
 
 import os
@@ -27,6 +28,7 @@ def _w4a16_kernel(
     GROUP_SIZE: tl.constexpr,                        # constexpr: baked in at compile time,
     HAS_BIAS: tl.constexpr,                          # so Triton can unroll and specialize
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    UNPACK_ONCE: tl.constexpr,
 ):
     # Which output tile is mine? The launch grid is (cdiv(M, BLOCK_M), cdiv(N, BLOCK_N)).
     pid_m = tl.program_id(0)
@@ -49,14 +51,26 @@ def _w4a16_kernel(
         a = tl.load(x_ptr + offs_m[:, None] * stride_xm + k[None, :] * stride_xk,
                     mask=mask_m[:, None], other=0.0)
 
-        # 2. Packed weights [BK, BN]. Row k // 8 holds k's nibble; the 8 k's that share an int32
-        #    load the same address, and the cache serves the repeats (improved in milestone 4).
-        packed = tl.load(qw_ptr + (k[:, None] // 8) * stride_qk + offs_n[None, :] * stride_qn,
-                         mask=mask_n[None, :], other=0)
+        if UNPACK_ONCE:
+            # 2+3 (milestone 4). Load the BK/8 packed rows once each: [BK/8, BN] int32.
+            offs_p = k0 // 8 + tl.arange(0, BLOCK_K // 8)
+            packed = tl.load(qw_ptr + offs_p[:, None] * stride_qk + offs_n[None, :] * stride_qn,
+                             mask=mask_n[None, :], other=0)
+            # Fan each int32 out to its 8 nibbles: [BK/8, 1, BN] >> [1, 8, 1] -> [BK/8, 8, BN].
+            shifts = tl.arange(0, 8) * 4
+            q = (packed[:, None, :] >> shifts[None, :, None]) & 0xF
+            # Merge the first two axes. Element (p, i) lands on row 8*p + i, which is exactly k - k0,
+            # because reshape keeps row-major order. Result: [BK, BN], same as the branch below.
+            q = tl.reshape(q, (BLOCK_K, BLOCK_N))
+        else:
+            # 2. Packed weights [BK, BN]. Row k // 8 holds k's nibble; the 8 k's that share an int32
+            #    load the same address, and the cache serves the repeats.
+            packed = tl.load(qw_ptr + (k[:, None] // 8) * stride_qk + offs_n[None, :] * stride_qn,
+                             mask=mask_n[None, :], other=0)
 
-        # 3. Unpack: move k's nibble to the bottom, then keep only 4 bits. The int32 is signed, so
-        #    >> copies the sign bit into the top; the & 0xF throws those copies away.
-        q = (packed >> ((k[:, None] % 8) * 4)) & 0xF            # [BK, BN], values 0..15
+            # 3. Unpack: move k's nibble to the bottom, then keep only 4 bits. The int32 is signed,
+            #    so >> copies the sign bit into the top; the & 0xF throws those copies away.
+            q = (packed >> ((k[:, None] % 8) * 4)) & 0xF        # [BK, BN], values 0..15
 
         # 4. One quantization group covers this whole k-tile (BLOCK_K divides GROUP_SIZE),
         #    so one row of scales and zeros serves all BK rows.
@@ -81,7 +95,8 @@ def _w4a16_kernel(
 
 
 def quant_linear(x, qweight, scales, qzeros, group_size=128, bias=None,
-                 *, block_m=16, block_n=64, block_k=64, num_warps=4, num_stages=2):
+                 *, block_m=16, block_n=64, block_k=64, num_warps=4, num_stages=2,
+                 unpack_once=False):
     """y = x @ dequant(W) + bias. Contract: serving-engine/KERNEL_INTERFACE.md v1."""
     assert x.dim() == 2, "the engine flattens x to [M, K] before calling"
     M, K = x.shape
@@ -91,6 +106,7 @@ def quant_linear(x, qweight, scales, qzeros, group_size=128, bias=None,
     assert scales.dtype == x.dtype and qzeros.dtype == torch.uint8
     assert K % group_size == 0 and group_size % block_k == 0, "a k-tile must sit inside one group"
     assert block_m >= 16, "tl.dot needs at least 16 rows; small M is padded with masks"
+    assert block_k % 8 == 0, "a k-tile must cover whole int32 words"
     if not x.is_cuda and os.environ.get("TRITON_INTERPRET") != "1":
         raise RuntimeError("CPU tensors need TRITON_INTERPRET=1 set before triton is imported")
 
@@ -106,6 +122,7 @@ def quant_linear(x, qweight, scales, qzeros, group_size=128, bias=None,
         y.stride(0), y.stride(1),
         GROUP_SIZE=group_size, HAS_BIAS=bias is not None,
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
+        UNPACK_ONCE=unpack_once,
         num_warps=num_warps, num_stages=num_stages,
     )
     return y
