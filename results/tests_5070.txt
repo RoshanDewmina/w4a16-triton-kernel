@@ -1,0 +1,15 @@
+........................................................................ [ 13%]
+........................................................................ [ 26%]
+........................................................................ [ 40%]
+........................................................................ [ 53%]
+........................................................................ [ 66%]
+........................................................................ [ 80%]
+........................................................................ [ 93%]
+...................................                                      [100%]
+=============================== warnings summary ===============================
+tests/test_configs.py::test_heuristic_configs_pass_the_kernel_asserts[[('block_k', 64), ('block_m', 16), ('block_n', 64), ('num_stages', 2), ('num_warps', 4), ('split_k', 1), ('unpack_once', False)]]
+  /home/roshan/projects/.venv/lib/python3.13/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+    warn_once(FP_FUSION_DEFAULT_WARNING)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+539 passed, 1 warning in 37.34s
