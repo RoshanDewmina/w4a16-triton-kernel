@@ -1,43 +1,52 @@
-# triton-kernel: 4-bit weight-only matmul (W4A16) for minserve
+# w4a16-triton-kernel: 4-bit Weight-Only Matmul (W4A16) for `minserve`
 
-`y = x @ dequant(W) + bias`, with W stored as 4-bit integers plus a scale and zero point per group of
-128 input channels. The weights are dequantized in registers, so GPU memory only ever moves about 4.19 bits
-per weight instead of 16. That is what makes decode (small M, memory-bound) faster.
+`y = x @ dequant(W) + bias`, storing `W` as packed 4-bit integers (`int32`, 8 weights/word) with
+per-group (`group_size=128`) fp16 scale and uint8 zero point (~4.19 bits/weight vs 16). Dequantizes
+in registers so memory-bound LLM decode moves ~3.8x fewer bytes from VRAM.
 
-Format and function signature: `KERNEL_INTERFACE.md` (v1) in the minserve engine. The engine's
-`minserve/quant.py` is the source of truth; the tests import it from there, so clone minserve next to
-this folder as `serving-engine/`, or point `MINSERVE_PATH` at it.
+Format contract: `KERNEL_INTERFACE.md` (v1) in `minserve`. Cross-checked against two independent
+references (`minserve/quant.py` and `tests/independent_reference.py` in float64).
 
-## Reading order
+## Status (2026-12-15, RTX 5070)
 
-1. `triton_kernel/tiled_reference.py`: the algorithm as plain PyTorch loops, one tile at a time.
-2. `triton_kernel/kernel.py`: the same loop as a Triton kernel, one program per output tile.
-3. `tests/`: what "correct" means (the contract's error bar, ragged shapes, the sign-bit trap).
-   `test_crosscheck.py` checks every variant against two references that share no code: the
-   engine's and `independent_reference.py`, written from the spec in float64.
-4. `bench/bench.py`: how GPU code is timed honestly.
+- [x] M1 tiled reference, tested against `minserve/quant.py`
+- [x] M2 Triton W4A16 kernel v1 + cross-check tests
+- [x] M3 GPU verification on RTX 5070 (`sm_120`): **539 / 539 tests passed** (0 skipped)
+- [x] M4a/b `unpack_once` + `split_k` for small-M SM occupancy
+- [x] M4c/d Tile autotune sweep (`bench/sweep.py`) + `gemv.py` decode path + tuned dispatch (`configs.py`)
+- [x] M5 Integrated end-to-end inside `minserve` (Qwen2.5-1.5B FP16 vs W4A16 + Qwen2.5-7B on 12 GB)
+
+---
+
+## RTX 5070 Tuned Kernel Results (2026-12-15)
+
+Hardware: NVIDIA GeForce RTX 5070 12 GB (672 GB/s peak, WSL2), PyTorch `2.15.0+cu132`, Triton `3.9.0`.
+Full sweep & raw logs on branch `gpu-results-2026-12-15`; summary CSV/charts in `results/`.
+
+| Layer Shape `(K, N)` | `M` | fp16 cuBLAS | Untuned W4A16 | **Tuned W4A16** | Speedup vs fp16 | PyTorch `tinygemm` |
+|---|---:|---:|---:|---:|---:|---:|
+| `(1536, 8960)` Qwen 1.5B gate/up | 1 | 59.1 us | 42.2 us | **23.9 us** *(split-K)* | **2.47x** (302 GB/s) | 21.9 us |
+| `(1536, 8960)` | 16 | 59.3 us | 42.9 us | **30.8 us** | **1.93x** (245 GB/s) | 34.7 us |
+| `(1536, 8960)` | 32 | 67.5 us | 61.3 us | **36.7 us** | **1.84x** (215 GB/s) | 61.3 us |
+| `(1536, 8960)` | 64 | 61.2 us | 108.4 us | **47.0 us** | **1.30x** (2.39x vs tinygemm) | 112.5 us |
+| `(1536, 8960)` prefill | 2048 | 826.2 us | 3,360.6 us | **931.7 us** | **0.89x** (3.6x vs untuned) | 3,384.3 us |
+| `(2048, 8192)` Llama-style MLP | 1 | 67.5 us | 49.0 us | **36.8 us** *(split-K)* | **1.84x** (240 GB/s) | 22.4 us |
+| `(2048, 8192)` | 16 | 73.6 us | 49.0 us | **38.8 us** *(split-K)* | **1.90x** (235 GB/s) | 40.8 us |
+| `(2048, 8192)` | 64 | 77.7 us | 133.0 us | **59.3 us** | **1.31x** (2.31x vs tinygemm) | 137.1 us |
+| `(8960, 1536)` down-proj | 1 | 57.2 us | 118.7 us | **30.9 us** *(split-K)* | **1.85x** (234 GB/s) | 21.9 us |
+| `(8960, 1536)` | 16 | 79.7 us | 120.7 us | **42.9 us** | **1.86x** (176 GB/s) | 42.9 us |
+
+- **Decode (`M=1..64`):** Autotuning + split-K reaches **up to 2.47x over fp16 cuBLAS** at `M=1` (within ~9% of CUDA `tinygemm` on Qwen gate/up) and **outperforms `tinygemm` by up to 2.39x** at `M=32..64`.
+- **Prefill (`M=2048`):** Recovers to **89–94% of fp16 cuBLAS** (`61 TFLOPS` on `2048x8192`, vs ~25% untuned and ~24% `tinygemm`).
+- **End-to-end inside `minserve` (RTX 5070, CUDA graphs):** **1.30–1.53x faster decode** (`226.3` vs `148.2 tok/s` at B=1; `4,912.5` vs `3,782.5 tok/s` at B=32) and **2.66x less weights VRAM** (`1.11 GB` vs `2.95 GB`) on `Qwen2.5-1.5B-Instruct`; runs **`Qwen2.5-7B-Instruct` in `5.39 GB` weights VRAM** (`74.2 tok/s` at B=1, `1,534 tok/s` at B=32) on a 12 GB card where FP16 OOMs.
+
+![Speedup](results/NVIDIA_GeForce_RTX_5070_speedup.png)
+![Bandwidth](results/NVIDIA_GeForce_RTX_5070_bandwidth.png)
 
 ## Run
 
 ```bash
-python -m pytest -q tests          # CPU: uses Triton's interpreter, about 3 minutes
-bash bench/run_on_gpu.sh           # any NVIDIA GPU on Linux or WSL2; see docs/LOCAL_GPU.md
+REQUIRE_GPU=1 python -m pytest -q -rf -p no:cacheprovider   # 539/539 on RTX 5070
+W4A16_TUNED=results/NVIDIA_GeForce_RTX_5070_tuned.json python bench/bench.py
+python bench/plot.py --peak-gbps 672 results/NVIDIA_GeForce_RTX_5070.csv
 ```
-
-On CPU the largest shapes and all bf16 cases are skipped (the interpreter is slow and has no bf16);
-they run on the GPU.
-
-## Status
-
-- [x] M1 tiled reference, tested against the engine's reference
-- [x] M2 Triton kernel v1, correct in the interpreter on every contract shape that fits the CPU budget
-- [ ] M3 GPU correctness and benchmark (scripts ready, not yet run)
-- [x] M4a `unpack_once=True`: load each int32 once (off by default until measured)
-- [x] M4b `split_k=N`: split K across programs for small M (off by default; needs an fp32 scratch buffer, which contract v1 does not allow)
-- [x] M3 first GPU run, RTX 5070 (results on branch gpu-results-2026-12-13): 337 of 338 tests passed; the one failure was a test tile too big for the card's 99 KB of shared memory, now fixed. Untuned: 1.4–1.6x over fp16 cuBLAS at M <= 16 on large-N layers, slower than fp16 on small-N layers and from M = 64 up; PyTorch's tinygemm int4 reaches 2.6–3.2x at M <= 16
-- [ ] M4c autotune: `bench/sweep.py` and `triton_kernel/configs.py` written and CPU-tested; needs a GPU run
-- [ ] M4d decode path without tensor cores (`triton_kernel/gemv.py`, no padding of M to 16): written and CPU-tested; needs a GPU run
-- Next GPU run: see docs/NEXT_RUN.md
-- [ ] M5 inside the engine: decode tokens/s and perplexity, fp16 vs int4
-
-Versions used: torch 2.15.0, triton 3.9.0.
